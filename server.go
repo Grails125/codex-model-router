@@ -302,6 +302,9 @@ func (router *Router) responses(w http.ResponseWriter, r *http.Request) {
 	}
 	compactionTurn := compactionRequested(r, payload)
 	expandRouterCompaction(payload)
+	if compactionTurn && provider != "openai" {
+		prepareThirdPartyCompaction(payload)
+	}
 	compact := strings.HasSuffix(r.URL.Path, "/compact")
 	if provider == "deepseek" && compact {
 		writeError(w, http.StatusBadRequest, "DeepSeek uses local conversation compaction")

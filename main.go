@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	Version      = "1.1.0"
+	Version      = "1.1.1"
 	defaultPort  = 49627
 	serviceLabel = "io.openai.codex-model-router"
 )

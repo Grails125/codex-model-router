@@ -46,6 +46,24 @@ func requestKindIsCompaction(raw string) bool {
 	return kind == "compaction" && implementation == "responses_compaction_v2"
 }
 
+func prepareThirdPartyCompaction(payload map[string]any) {
+	if _, ok := payload["tools"]; ok {
+		payload["tool_choice"] = "none"
+	} else {
+		delete(payload, "tool_choice")
+	}
+	delete(payload, "parallel_tool_calls")
+	delete(payload, "response_format")
+	text, ok := payload["text"].(map[string]any)
+	if !ok {
+		return
+	}
+	delete(text, "format")
+	if len(text) == 0 {
+		delete(payload, "text")
+	}
+}
+
 func expandRouterCompaction(payload map[string]any) {
 	input, ok := payload["input"].([]any)
 	if !ok {
@@ -131,7 +149,8 @@ func adaptThirdPartyCompaction(raw []byte) ([]byte, error) {
 	reader := bufio.NewReader(bytes.NewReader(raw))
 	var output bytes.Buffer
 	var textDeltas strings.Builder
-	var completedText strings.Builder
+	var completedText string
+	var reasoningText strings.Builder
 	compactionCount := 0
 	nextOutputIndex := 0
 	completed := false
@@ -153,20 +172,41 @@ func adaptThirdPartyCompaction(raw []byte) ([]byte, error) {
 			}
 		case "response.output_text.done":
 			if text, ok := event["text"].(string); ok && textDeltas.Len() == 0 {
-				completedText.WriteString(text)
+				completedText = text
+			}
+		case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
+			if delta, ok := event["delta"].(string); ok {
+				reasoningText.WriteString(delta)
+			}
+		case "response.reasoning_text.done", "response.reasoning_summary_text.done":
+			if text, ok := event["text"].(string); ok && reasoningText.Len() == 0 {
+				reasoningText.WriteString(text)
+			}
+		case "response.content_part.done":
+			part, _ := event["part"].(map[string]any)
+			if text, ok := part["text"].(string); ok && textDeltas.Len() == 0 {
+				completedText = text
 			}
 		case "response.output_item.done":
 			item, _ := event["item"].(map[string]any)
 			if itemType, _ := item["type"].(string); itemType == "compaction" {
 				compactionCount++
 			} else if itemType == "message" {
-				completedText.WriteString(messageItemText(item))
+				completedText = messageItemText(item)
+			} else if itemType == "reasoning" {
+				reasoningText.WriteString(reasoningItemText(item))
 			}
 		case "response.completed":
 			if !completed && compactionCount == 0 {
 				summary := textDeltas.String()
 				if strings.TrimSpace(summary) == "" {
-					summary = completedText.String()
+					summary = completedText
+				}
+				if strings.TrimSpace(summary) == "" {
+					summary = completedResponseText(event)
+				}
+				if strings.TrimSpace(summary) == "" {
+					summary = reasoningText.String()
 				}
 				if strings.TrimSpace(summary) == "" {
 					return nil, errors.New("third-party compaction completed without a summary")
@@ -227,6 +267,46 @@ func messageItemText(item map[string]any) string {
 		part, _ := value.(map[string]any)
 		if itemText, ok := part["text"].(string); ok {
 			text.WriteString(itemText)
+		}
+	}
+	return text.String()
+}
+
+func reasoningItemText(item map[string]any) string {
+	var text strings.Builder
+	if summary, ok := item["summary"].([]any); ok {
+		for _, value := range summary {
+			part, _ := value.(map[string]any)
+			if itemText, ok := part["text"].(string); ok {
+				text.WriteString(itemText)
+			}
+		}
+	}
+	if content, ok := item["content"].([]any); ok {
+		for _, value := range content {
+			part, _ := value.(map[string]any)
+			if itemText, ok := part["text"].(string); ok {
+				text.WriteString(itemText)
+			}
+		}
+	}
+	return text.String()
+}
+
+func completedResponseText(event map[string]any) string {
+	response, _ := event["response"].(map[string]any)
+	if text, ok := response["output_text"].(string); ok && strings.TrimSpace(text) != "" {
+		return text
+	}
+	output, _ := response["output"].([]any)
+	var text strings.Builder
+	for _, value := range output {
+		item, _ := value.(map[string]any)
+		switch item["type"] {
+		case "message":
+			text.WriteString(messageItemText(item))
+		case "reasoning":
+			text.WriteString(reasoningItemText(item))
 		}
 	}
 	return text.String()
